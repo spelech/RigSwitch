@@ -120,7 +120,7 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
             var endpoints = await _audioDirector.EnumerateAudioEndpointsAsync(cancellationToken).ConfigureAwait(false);
             var endpointList = endpoints as IList<AudioEndpointInfo> ?? endpoints.ToList();
             var blacklisted = settings.BlacklistedAudioEndpointIds ?? [];
-            var allowedEndpoints = endpointList.Where(e => !MatchesBlacklist(e, blacklisted, settings.CachedDeviceNames)).ToList();
+            var allowedEndpoints = endpointList.Where(e => !MatchesBlacklist(e, blacklisted, settings.CachedDeviceNames, settings.CustomDeviceNames)).ToList();
             var playbackEndpoints = allowedEndpoints.Where(e => e.Flow == AudioDeviceFlow.Playback).ToList();
             var captureEndpoints = allowedEndpoints.Where(e => e.Flow == AudioDeviceFlow.Capture).ToList();
 
@@ -129,26 +129,26 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
 
             if (preset.AudioPriorityIds is { Count: > 0 })
             {
-                resolvedAudioId = ResolveNextCycledRankedEndpoint(preset.AudioPriorityIds, playbackEndpoints, blacklisted, isPlayback: true, settings.CachedDeviceNames);
+                resolvedAudioId = ResolveNextCycledRankedEndpoint(preset.AudioPriorityIds, playbackEndpoints, blacklisted, isPlayback: true, settings.CachedDeviceNames, settings.CustomDeviceNames);
             }
             else
             {
                 var targetAudioId = newMode == AudioOutputMode.Secondary && !string.IsNullOrWhiteSpace(preset.SecondaryAudioId)
                     ? preset.SecondaryAudioId
                     : preset.PrimaryAudioId;
-                resolvedAudioId = ResolveAudioEndpoint(targetAudioId, preset.FallbackAudioId, playbackEndpoints, blacklisted, settings.CachedDeviceNames);
+                resolvedAudioId = ResolveAudioEndpoint(targetAudioId, preset.FallbackAudioId, playbackEndpoints, blacklisted, settings.CachedDeviceNames, settings.CustomDeviceNames);
             }
 
             if (preset.MicrophonePriorityIds is { Count: > 0 })
             {
-                resolvedMicId = ResolveNextCycledRankedEndpoint(preset.MicrophonePriorityIds, captureEndpoints, blacklisted, isPlayback: false, settings.CachedDeviceNames);
+                resolvedMicId = ResolveNextCycledRankedEndpoint(preset.MicrophonePriorityIds, captureEndpoints, blacklisted, isPlayback: false, settings.CachedDeviceNames, settings.CustomDeviceNames);
             }
             else
             {
                 var targetMicId = newMode == AudioOutputMode.Secondary && !string.IsNullOrWhiteSpace(preset.SecondaryMicrophoneId)
                     ? preset.SecondaryMicrophoneId
                     : preset.PrimaryMicrophoneId;
-                resolvedMicId = ResolveAudioEndpoint(targetMicId, preset.FallbackMicrophoneId, captureEndpoints, blacklisted, settings.CachedDeviceNames);
+                resolvedMicId = ResolveAudioEndpoint(targetMicId, preset.FallbackMicrophoneId, captureEndpoints, blacklisted, settings.CachedDeviceNames, settings.CustomDeviceNames);
             }
 
             if (!string.IsNullOrWhiteSpace(resolvedAudioId))
@@ -281,7 +281,7 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
             var endpoints = await _audioDirector.EnumerateAudioEndpointsAsync(cancellationToken).ConfigureAwait(false);
             var endpointList = endpoints as IList<AudioEndpointInfo> ?? endpoints.ToList();
             var blacklisted = settings.BlacklistedAudioEndpointIds ?? [];
-            var allowedEndpoints = endpointList.Where(e => !MatchesBlacklist(e, blacklisted, settings.CachedDeviceNames)).ToList();
+            var allowedEndpoints = endpointList.Where(e => !MatchesBlacklist(e, blacklisted, settings.CachedDeviceNames, settings.CustomDeviceNames)).ToList();
             var playbackEndpoints = allowedEndpoints.Where(e => e.Flow == AudioDeviceFlow.Playback).ToList();
             var captureEndpoints = allowedEndpoints.Where(e => e.Flow == AudioDeviceFlow.Capture).ToList();
 
@@ -292,18 +292,18 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
                     : preset.PrimaryAudioId);
 
             if (!string.IsNullOrWhiteSpace(topTargetCandidate) &&
-                !IsCandidateActive(topTargetCandidate, playbackEndpoints, settings.CachedDeviceNames))
+                !IsCandidateActive(topTargetCandidate, playbackEndpoints, settings.CachedDeviceNames, settings.CustomDeviceNames))
             {
                 for (int attempt = 0; attempt < 10; attempt++)
                 {
                     await Task.Delay(250, cancellationToken).ConfigureAwait(false);
                     endpoints = await _audioDirector.EnumerateAudioEndpointsAsync(cancellationToken).ConfigureAwait(false);
                     endpointList = endpoints as IList<AudioEndpointInfo> ?? endpoints.ToList();
-                    allowedEndpoints = endpointList.Where(e => !MatchesBlacklist(e, blacklisted, settings.CachedDeviceNames)).ToList();
+                    allowedEndpoints = endpointList.Where(e => !MatchesBlacklist(e, blacklisted, settings.CachedDeviceNames, settings.CustomDeviceNames)).ToList();
                     playbackEndpoints = allowedEndpoints.Where(e => e.Flow == AudioDeviceFlow.Playback).ToList();
                     captureEndpoints = allowedEndpoints.Where(e => e.Flow == AudioDeviceFlow.Capture).ToList();
 
-                    if (IsCandidateActive(topTargetCandidate, playbackEndpoints, settings.CachedDeviceNames))
+                    if (IsCandidateActive(topTargetCandidate, playbackEndpoints, settings.CachedDeviceNames, settings.CustomDeviceNames))
                     {
                         break;
                     }
@@ -313,14 +313,14 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
             string? resolvedAudioId;
             if (preset.AudioPriorityIds is { Count: > 0 })
             {
-                resolvedAudioId = ResolveRankedAudioEndpoint(preset.AudioPriorityIds, playbackEndpoints, blacklisted, settings.CachedDeviceNames);
+                resolvedAudioId = ResolveRankedAudioEndpoint(preset.AudioPriorityIds, playbackEndpoints, blacklisted, settings.CachedDeviceNames, settings.CustomDeviceNames);
             }
             else
             {
                 var targetAudioId = settings.ActiveAudioOutputMode == AudioOutputMode.Secondary && !string.IsNullOrWhiteSpace(preset.SecondaryAudioId)
                     ? preset.SecondaryAudioId
                     : preset.PrimaryAudioId;
-                resolvedAudioId = ResolveAudioEndpoint(targetAudioId, preset.FallbackAudioId, playbackEndpoints, blacklisted, settings.CachedDeviceNames);
+                resolvedAudioId = ResolveAudioEndpoint(targetAudioId, preset.FallbackAudioId, playbackEndpoints, blacklisted, settings.CachedDeviceNames, settings.CustomDeviceNames);
             }
 
             if (!string.IsNullOrWhiteSpace(resolvedAudioId))
@@ -332,14 +332,14 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
             string? resolvedMicId;
             if (preset.MicrophonePriorityIds is { Count: > 0 })
             {
-                resolvedMicId = ResolveRankedAudioEndpoint(preset.MicrophonePriorityIds, captureEndpoints, blacklisted, settings.CachedDeviceNames);
+                resolvedMicId = ResolveRankedAudioEndpoint(preset.MicrophonePriorityIds, captureEndpoints, blacklisted, settings.CachedDeviceNames, settings.CustomDeviceNames);
             }
             else
             {
                 var targetMicId = settings.ActiveAudioOutputMode == AudioOutputMode.Secondary && !string.IsNullOrWhiteSpace(preset.SecondaryMicrophoneId)
                     ? preset.SecondaryMicrophoneId
                     : preset.PrimaryMicrophoneId;
-                resolvedMicId = ResolveAudioEndpoint(targetMicId, preset.FallbackMicrophoneId, captureEndpoints, blacklisted, settings.CachedDeviceNames);
+                resolvedMicId = ResolveAudioEndpoint(targetMicId, preset.FallbackMicrophoneId, captureEndpoints, blacklisted, settings.CachedDeviceNames, settings.CustomDeviceNames);
             }
 
             if (!string.IsNullOrWhiteSpace(resolvedMicId))
@@ -486,14 +486,16 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
     private static bool MatchesBlacklist(
         AudioEndpointInfo endpoint,
         IReadOnlyList<string>? blacklisted,
-        IDictionary<string, string>? cachedNames)
-        => AudioEndpointMatcher.MatchesBlacklist(endpoint, blacklisted, cachedNames);
+        IDictionary<string, string>? cachedNames,
+        IDictionary<string, string>? customNames = null)
+        => AudioEndpointMatcher.MatchesBlacklist(endpoint, blacklisted, cachedNames, customNames);
 
     private static string? ResolveRankedAudioEndpoint(
         IReadOnlyList<string> rankedIds,
         IList<AudioEndpointInfo> allowedEndpoints,
         IReadOnlyList<string>? blacklisted = null,
-        IDictionary<string, string>? cachedNames = null)
+        IDictionary<string, string>? cachedNames = null,
+        IDictionary<string, string>? customNames = null)
     {
         foreach (var candidateId in rankedIds)
         {
@@ -508,9 +510,9 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
             }
 
             var activeMatch = allowedEndpoints.FirstOrDefault(e =>
-                (MatchesEndpoint(e.Id, candidateId) || MatchesFriendlyName(candidateId, e.Name, cachedNames)) &&
+                (MatchesEndpoint(e.Id, candidateId) || AudioEndpointMatcher.MatchesFriendlyName(candidateId, e, cachedNames, customNames)) &&
                 e.State == DevicePresenceState.Active &&
-                !MatchesBlacklist(e, blacklisted, cachedNames));
+                !MatchesBlacklist(e, blacklisted, cachedNames, customNames));
             if (activeMatch != null)
             {
                 return activeMatch.Id;
@@ -525,7 +527,8 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
         IList<AudioEndpointInfo> allowedEndpoints,
         IReadOnlyList<string>? blacklisted,
         bool isPlayback,
-        IDictionary<string, string>? cachedNames = null)
+        IDictionary<string, string>? cachedNames = null,
+        IDictionary<string, string>? customNames = null)
     {
         var activeRanked = new List<AudioEndpointInfo>();
         foreach (var candidateId in rankedIds)
@@ -541,7 +544,7 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
             }
 
             var match = allowedEndpoints.FirstOrDefault(e =>
-                (MatchesEndpoint(e.Id, candidateId) || MatchesFriendlyName(candidateId, e.Name, cachedNames)) &&
+                (MatchesEndpoint(e.Id, candidateId) || AudioEndpointMatcher.MatchesFriendlyName(candidateId, e, cachedNames, customNames)) &&
                 e.State == DevicePresenceState.Active);
             if (match != null && !activeRanked.Any(x => MatchesEndpoint(x.Id, match.Id)))
             {
@@ -569,7 +572,8 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
         string? fallbackAudioId,
         IEnumerable<AudioEndpointInfo> endpoints,
         IReadOnlyList<string>? blacklisted = null,
-        IDictionary<string, string>? cachedNames = null)
+        IDictionary<string, string>? cachedNames = null,
+        IDictionary<string, string>? customNames = null)
     {
         if (string.IsNullOrWhiteSpace(primaryAudioId) && string.IsNullOrWhiteSpace(fallbackAudioId))
         {
@@ -583,13 +587,13 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
         var effectiveFallback = isFallbackBlacklisted ? null : fallbackAudioId;
 
         var candidates = endpoints as IList<AudioEndpointInfo> ?? endpoints.ToList();
-        var allowedCandidates = candidates.Where(e => !MatchesBlacklist(e, blacklisted, cachedNames)).ToList();
+        var allowedCandidates = candidates.Where(e => !MatchesBlacklist(e, blacklisted, cachedNames, customNames)).ToList();
 
         var primaryMatch = allowedCandidates.FirstOrDefault(e =>
-            (MatchesEndpoint(e.Id, effectivePrimary) || MatchesFriendlyName(effectivePrimary, e.Name, cachedNames)) &&
+            (MatchesEndpoint(e.Id, effectivePrimary) || AudioEndpointMatcher.MatchesFriendlyName(effectivePrimary, e, cachedNames, customNames)) &&
             e.State == DevicePresenceState.Active);
         var fallbackMatch = allowedCandidates.FirstOrDefault(e =>
-            (MatchesEndpoint(e.Id, effectiveFallback) || MatchesFriendlyName(effectiveFallback, e.Name, cachedNames)) &&
+            (MatchesEndpoint(e.Id, effectiveFallback) || AudioEndpointMatcher.MatchesFriendlyName(effectiveFallback, e, cachedNames, customNames)) &&
             e.State == DevicePresenceState.Active);
 
         if (!string.IsNullOrWhiteSpace(effectivePrimary) && primaryMatch != null)
@@ -621,10 +625,11 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
     private static bool IsCandidateActive(
         string candidateId,
         IEnumerable<AudioEndpointInfo> endpoints,
-        IDictionary<string, string>? cachedNames)
+        IDictionary<string, string>? cachedNames,
+        IDictionary<string, string>? customNames = null)
     {
         return endpoints.Any(e => e.State == DevicePresenceState.Active &&
-            (MatchesEndpoint(e.Id, candidateId) || MatchesFriendlyName(candidateId, e.Name, cachedNames)));
+            (MatchesEndpoint(e.Id, candidateId) || AudioEndpointMatcher.MatchesFriendlyName(candidateId, e, cachedNames, customNames)));
     }
 
     private static bool MatchesFriendlyName(string? candidateId, string? endpointName, IDictionary<string, string>? cachedNames)

@@ -170,7 +170,6 @@ public static partial class AudioEndpointMatcher
             return true;
         }
 
-        // Also allow matching if customNames has a different name than cachedNames
         if (cachedNames != null && customNames != null &&
             cachedNames.ContainsKey(candidateId) &&
             customNames.TryGetValue(candidateId, out var customName) &&
@@ -218,7 +217,6 @@ public static partial class AudioEndpointMatcher
             return custom;
         }
 
-        // Support direct non-GUID name entries (e.g. "USB2.0 Device" or "Chassis - Fosi BST-1")
         if (!GuidPattern().IsMatch(candidateId))
         {
             return candidateId;
@@ -239,64 +237,89 @@ public static partial class AudioEndpointMatcher
             return true;
         }
 
-        var normalizedCandidate = NormalizeEndpointName(candidateName);
-        var normalizedEndpoint = NormalizeEndpointName(endpoint.Name);
-        if (string.Equals(normalizedCandidate, normalizedEndpoint, StringComparison.OrdinalIgnoreCase))
+        var (candidatePrefix, candidateRawAdapter) = SplitEndpointName(candidateName);
+        var (endpointPrefix, endpointRawAdapter) = SplitEndpointName(endpoint.Name);
+
+        var candidateAdapter = NormalizeAdapterName(candidateRawAdapter);
+        var endpointAdapter = NormalizeAdapterName(
+            !string.IsNullOrWhiteSpace(endpointRawAdapter) ? endpointRawAdapter : endpoint.AdapterDescription);
+
+        // Full normalized name match (e.g. "Headphones (2- Arctis Nova 7X)" == "Headphones (3- Arctis Nova 7X)")
+        if (string.Equals(candidatePrefix, endpointPrefix, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(candidateAdapter, endpointAdapter, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        var candidatePrefix = ExtractModelPrefix(candidateName);
-        var endpointPrefix = ExtractModelPrefix(endpoint.Name);
         bool candidateHasSpecificPrefix = !string.IsNullOrWhiteSpace(candidatePrefix) && !GenericRolePrefixes.Contains(candidatePrefix);
         bool endpointHasSpecificPrefix = !string.IsNullOrWhiteSpace(endpointPrefix) && !GenericRolePrefixes.Contains(endpointPrefix);
 
+        // Specific model prefix match (e.g. "MPG341CX OLED" == "MPG341CX OLED")
         if (candidateHasSpecificPrefix && endpointHasSpecificPrefix &&
             string.Equals(candidatePrefix, endpointPrefix, StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }
 
-        // Adapter / parenthetical suffix fallback for specific USB audio devices (e.g. "USB2.0 Device", "USB Audio Adapter", "Pebble V3").
-        // Guard against matching two distinct non-generic prefixes (e.g., two different devices) or shared buses (e.g., NVIDIA HD Audio).
-        if (candidateHasSpecificPrefix && endpointHasSpecificPrefix)
+        // Bare non-parenthesized adapter name match (e.g. "USB2.0 Device" or "2- USB2.0 Device")
+        if (string.IsNullOrWhiteSpace(candidateRawAdapter))
+        {
+            var normalizedBare = NormalizeAdapterName(candidateName);
+            if (!string.IsNullOrWhiteSpace(normalizedBare) &&
+                !GenericRolePrefixes.Contains(normalizedBare) &&
+                !SharedBusAdapters.Contains(normalizedBare) &&
+                !string.IsNullOrWhiteSpace(endpointAdapter) &&
+                string.Equals(normalizedBare, endpointAdapter, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        // Adapter fallback is ONLY for renamed-custom-prefix <-> generic-reset-prefix (e.g. "Pedals - Nobsound (USB2.0 Device)" <-> "Speakers (USB2.0 Device)").
+        // Reject when both have distinct specific prefixes OR both have distinct generic roles (e.g. "Headset Earphone (Arctis)" vs "Headphones (Arctis)").
+        if (candidateHasSpecificPrefix == endpointHasSpecificPrefix)
         {
             return false;
         }
 
-        var candidateAdapter = NormalizeAdapterName(ExtractAdapterName(candidateName));
-        var endpointAdapter = NormalizeAdapterName(
-            !string.IsNullOrWhiteSpace(ExtractAdapterName(endpoint.Name))
-                ? ExtractAdapterName(endpoint.Name)
-                : endpoint.AdapterDescription);
-
-        if (!string.IsNullOrWhiteSpace(candidateAdapter) &&
-            !string.IsNullOrWhiteSpace(endpointAdapter) &&
-            !SharedBusAdapters.Contains(candidateAdapter) &&
-            !SharedBusAdapters.Contains(endpointAdapter) &&
-            string.Equals(candidateAdapter, endpointAdapter, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        // Also allow matching if candidateName is a bare adapter/device name (no parentheses)
-        if (string.IsNullOrWhiteSpace(ExtractAdapterName(candidateName)) &&
-            !GenericRolePrefixes.Contains(candidateName.Trim()) &&
-            !SharedBusAdapters.Contains(candidateName.Trim()) &&
-            !string.IsNullOrWhiteSpace(endpointAdapter) &&
-            string.Equals(candidateName.Trim(), endpointAdapter, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        return false;
+        return !string.IsNullOrWhiteSpace(candidateAdapter) &&
+               !string.IsNullOrWhiteSpace(endpointAdapter) &&
+               !SharedBusAdapters.Contains(candidateAdapter) &&
+               !SharedBusAdapters.Contains(endpointAdapter) &&
+               string.Equals(candidateAdapter, endpointAdapter, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string NormalizeEndpointName(string name)
+    private static (string Prefix, string Adapter) SplitEndpointName(string name)
     {
-        var prefix = ExtractModelPrefix(name);
-        var adapter = NormalizeAdapterName(ExtractAdapterName(name));
-        return string.IsNullOrWhiteSpace(adapter) ? prefix : $"{prefix} ({adapter})";
+        var trimmed = name.Trim();
+        if (trimmed.EndsWith(')'))
+        {
+            int depth = 0;
+            for (int i = trimmed.Length - 1; i >= 0; i--)
+            {
+                if (trimmed[i] == ')')
+                {
+                    depth++;
+                }
+                else if (trimmed[i] == '(')
+                {
+                    depth--;
+                    if (depth == 0)
+                    {
+                        var prefix = trimmed[..i].Trim();
+                        var adapter = trimmed[(i + 1)..^1].Trim();
+                        if (!string.IsNullOrWhiteSpace(prefix))
+                        {
+                            return (prefix, adapter);
+                        }
+
+                        break;
+                    }
+                }
+            }
+        }
+
+        return (trimmed, string.Empty);
     }
 
     private static string NormalizeAdapterName(string adapter)
@@ -307,23 +330,5 @@ public static partial class AudioEndpointMatcher
         }
 
         return WindowsEnumerationPrefixPattern().Replace(adapter.Trim(), string.Empty).Trim();
-    }
-
-    private static string ExtractModelPrefix(string name)
-    {
-        int parenIdx = name.LastIndexOf('(');
-        return (parenIdx > 0 ? name[..parenIdx] : name).Trim();
-    }
-
-    private static string ExtractAdapterName(string name)
-    {
-        int openIdx = name.LastIndexOf('(');
-        int closeIdx = name.LastIndexOf(')');
-        if (openIdx >= 0 && closeIdx > openIdx + 1)
-        {
-            return name[(openIdx + 1)..closeIdx].Trim();
-        }
-
-        return string.Empty;
     }
 }
