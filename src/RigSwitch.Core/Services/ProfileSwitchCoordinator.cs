@@ -487,39 +487,7 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
         AudioEndpointInfo endpoint,
         IReadOnlyList<string>? blacklisted,
         IDictionary<string, string>? cachedNames)
-    {
-        if (blacklisted == null || blacklisted.Count == 0)
-        {
-            return false;
-        }
-
-        foreach (var b in blacklisted)
-        {
-            if (string.IsNullOrWhiteSpace(b))
-            {
-                continue;
-            }
-
-            if (MatchesEndpoint(b, endpoint.Id))
-            {
-                return true;
-            }
-
-            if (MatchesFriendlyName(b, endpoint.Name, cachedNames))
-            {
-                return true;
-            }
-
-            if (cachedNames != null && cachedNames.TryGetValue(b, out var cachedBlacklistName) &&
-                !string.IsNullOrWhiteSpace(cachedBlacklistName) &&
-                string.Equals(cachedBlacklistName, endpoint.Name, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
+        => AudioEndpointMatcher.MatchesBlacklist(endpoint, blacklisted, cachedNames);
 
     private static string? ResolveRankedAudioEndpoint(
         IReadOnlyList<string> rankedIds,
@@ -660,70 +628,15 @@ public sealed partial class ProfileSwitchCoordinator : IProfileSwitchCoordinator
     }
 
     private static bool MatchesFriendlyName(string? candidateId, string? endpointName, IDictionary<string, string>? cachedNames)
-    {
-        if (string.IsNullOrWhiteSpace(candidateId) || string.IsNullOrWhiteSpace(endpointName) || cachedNames == null)
-        {
-            return false;
-        }
-
-        if (cachedNames.TryGetValue(candidateId, out var candidateName) && !string.IsNullOrWhiteSpace(candidateName))
-        {
-            if (string.Equals(candidateName, endpointName, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            var candidateModel = ExtractModelPrefix(candidateName);
-            var endpointModel = ExtractModelPrefix(endpointName);
-            if (!string.IsNullOrWhiteSpace(candidateModel) &&
-                !string.IsNullOrWhiteSpace(endpointModel) &&
-                string.Equals(candidateModel, endpointModel, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static string ExtractModelPrefix(string name)
-    {
-        int parenIdx = name.IndexOf('(');
-        return (parenIdx > 0 ? name[..parenIdx] : name).Trim();
-    }
+        => AudioEndpointMatcher.MatchesFriendlyName(candidateId, endpointName, cachedNames);
 
     private static bool IsDisplayConnected(string targetMonitorId, IEnumerable<DisplayDeviceInfo> displays)
     {
         return displays.Any(d => d.Matches(targetMonitorId));
     }
 
-    [GeneratedRegex(@"(?:\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", RegexOptions.RightToLeft)]
-    private static partial Regex GuidPattern();
-
     private static bool MatchesEndpoint(string? idA, string? idB)
-    {
-        if (string.IsNullOrWhiteSpace(idA) || string.IsNullOrWhiteSpace(idB))
-        {
-            return false;
-        }
-
-        if (string.Equals(idA, idB, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        var matchA = GuidPattern().Match(idA);
-        var matchB = GuidPattern().Match(idB);
-
-        if (matchA.Success && matchB.Success &&
-            Guid.TryParse(matchA.Value, out var guidA) &&
-            Guid.TryParse(matchB.Value, out var guidB))
-        {
-            return guidA == guidB;
-        }
-
-        return false;
-    }
+        => AudioEndpointMatcher.MatchesEndpoint(idA, idB);
 
     /// <inheritdoc />
     public void Dispose()
