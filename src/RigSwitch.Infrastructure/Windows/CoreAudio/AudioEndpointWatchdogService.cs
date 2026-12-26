@@ -1,16 +1,16 @@
 namespace RigSwitch.Infrastructure.Windows.CoreAudio;
 
 using System.Diagnostics;
-using System.Text.RegularExpressions;
 using RigSwitch.Core.Enums;
 using RigSwitch.Core.Interfaces;
 using RigSwitch.Core.Models;
+using RigSwitch.Core.Services;
 
 /// <summary>
 /// Monitors Windows CoreAudio default playback endpoints in the background,
 /// enforcing primary speaker routing and immediately reverting unauthorized shifts to blacklisted devices.
 /// </summary>
-public sealed partial class AudioEndpointWatchdogService : IAudioEndpointWatchdogService
+public sealed class AudioEndpointWatchdogService : IAudioEndpointWatchdogService
 {
     private readonly INativeAudioProvider _provider;
     private readonly IAudioEndpointDirector _director;
@@ -25,9 +25,9 @@ public sealed partial class AudioEndpointWatchdogService : IAudioEndpointWatchdo
     private string? _intentionalSwitchEndpointId;
     private DateTime _intentionalSwitchTimestamp = DateTime.MinValue;
 
-    private bool _isRunning;
+    private volatile bool _isRunning;
     private bool _isProfileSwitchInProgress;
-    private bool _disposed;
+    private volatile bool _disposed;
 
     /// <inheritdoc/>
     public bool IsRunning => _isRunning;
@@ -64,7 +64,37 @@ public sealed partial class AudioEndpointWatchdogService : IAudioEndpointWatchdo
             _isRunning = true;
             _provider.DefaultDeviceChanged += OnDefaultDeviceChanged;
             _provider.DeviceStateChanged += OnDeviceStateChanged;
+            ScheduleDebouncedEvaluation(null);
         }
+    }
+
+    private void ScheduleDebouncedEvaluation(string? defaultDeviceId)
+    {
+        var oldCts = _debounceCts;
+        _debounceCts = new CancellationTokenSource();
+        var token = _debounceCts.Token;
+        if (oldCts != null)
+        {
+            oldCts.Cancel();
+            oldCts.Dispose();
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(_debounceMs, token).ConfigureAwait(false);
+                await EvaluateEndpointChangeAsync(defaultDeviceId, token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Debounced by newer event or explicitly stopped
+            }
+            catch (Exception ex)
+            {
+                Debug.WriteLine($"[AudioEndpointWatchdogService] Error processing device change: {ex}");
+            }
+        }, token);
     }
 
     /// <inheritdoc/>
@@ -151,26 +181,7 @@ public sealed partial class AudioEndpointWatchdogService : IAudioEndpointWatchdo
                 return;
             }
 
-            var oldCts = _debounceCts;
-            _debounceCts = new CancellationTokenSource();
-            var token = _debounceCts.Token;
-            oldCts?.Cancel();
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await Task.Delay(_debounceMs, token).ConfigureAwait(false);
-                    await EvaluateEndpointChangeAsync(null, token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"[AudioEndpointWatchdogService] Error processing device state change: {ex}");
-                }
-            }, token);
+            ScheduleDebouncedEvaluation(null);
         }
     }
 
@@ -203,27 +214,7 @@ public sealed partial class AudioEndpointWatchdogService : IAudioEndpointWatchdo
                 return;
             }
 
-            var oldCts = _debounceCts;
-            _debounceCts = new CancellationTokenSource();
-            var token = _debounceCts.Token;
-            oldCts?.Cancel();
-
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    await Task.Delay(_debounceMs, token).ConfigureAwait(false);
-                    await EvaluateEndpointChangeAsync(defaultDeviceId, token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Debounced by newer event or explicitly stopped
-                }
-                catch (Exception ex)
-                {
-                    Debug.WriteLine($"[AudioEndpointWatchdogService] Error processing device change: {ex}");
-                }
-            }, token);
+            ScheduleDebouncedEvaluation(defaultDeviceId);
         }
     }
 
@@ -275,22 +266,35 @@ public sealed partial class AudioEndpointWatchdogService : IAudioEndpointWatchdo
                 }
             }
 
-            bool isBlacklisted = MatchesBlacklist(effectiveEndpointId, blacklisted, renderEndpoints, settings.CachedDeviceNames);
+            bool isBlacklisted = AudioEndpointMatcher.MatchesBlacklist(
+                effectiveEndpointId,
+                blacklisted,
+                renderEndpoints,
+                settings.CachedDeviceNames,
+                settings.CustomDeviceNames);
             if (isBlacklisted)
             {
                 string? targetId = null;
                 lock (_syncLock)
                 {
-                    if (IsEndpointAvailable(_activeExpectedEndpointId, blacklisted, renderEndpoints, settings.CachedDeviceNames))
-                    {
-                        targetId = _activeExpectedEndpointId;
-                    }
+                    targetId = ResolveActiveEndpointId(
+                        _activeExpectedEndpointId,
+                        blacklisted,
+                        renderEndpoints,
+                        settings.CachedDeviceNames,
+                        settings.CustomDeviceNames);
                 }
 
                 if (string.IsNullOrWhiteSpace(targetId))
                 {
                     var activePreset = settings.GetActivePreset(settings.LastActiveProfile);
-                    targetId = ResolveEffectiveTargetEndpoint(activePreset, settings.ActiveAudioOutputMode, blacklisted, renderEndpoints, settings.CachedDeviceNames);
+                    targetId = ResolveEffectiveTargetEndpoint(
+                        activePreset,
+                        settings.ActiveAudioOutputMode,
+                        blacklisted,
+                        renderEndpoints,
+                        settings.CachedDeviceNames,
+                        settings.CustomDeviceNames);
                 }
 
                 if (!string.IsNullOrWhiteSpace(targetId))
@@ -315,10 +319,11 @@ public sealed partial class AudioEndpointWatchdogService : IAudioEndpointWatchdo
                     AudioOutputMode.Primary,
                     blacklisted,
                     renderEndpoints,
-                    settings.CachedDeviceNames);
+                    settings.CachedDeviceNames,
+                    settings.CustomDeviceNames);
 
                 if (!string.IsNullOrWhiteSpace(effectiveTargetId) &&
-                    !MatchesEndpoint(effectiveTargetId, effectiveEndpointId))
+                    !AudioEndpointMatcher.MatchesEndpoint(effectiveTargetId, effectiveEndpointId))
                 {
                     lock (_syncLock)
                     {
@@ -330,18 +335,21 @@ public sealed partial class AudioEndpointWatchdogService : IAudioEndpointWatchdo
                 }
             }
 
-            // Allowed human switch between valid non-blacklisted devices
-            if (!string.IsNullOrWhiteSpace(newEndpointId))
+            // Allowed human switch between valid non-blacklisted devices (or startup / state-change baseline)
+            lock (_syncLock)
             {
-                lock (_syncLock)
-                {
-                    _activeExpectedEndpointId = newEndpointId;
-                }
+                _activeExpectedEndpointId = effectiveEndpointId;
             }
         }
         finally
         {
-            _reentrancyLock.Release();
+            try
+            {
+                _reentrancyLock.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
     }
 
@@ -363,7 +371,8 @@ public sealed partial class AudioEndpointWatchdogService : IAudioEndpointWatchdo
         AudioOutputMode mode,
         IReadOnlyList<string>? blacklisted,
         IReadOnlyList<AudioEndpointInfo>? renderEndpoints,
-        IDictionary<string, string>? cachedNames = null)
+        IDictionary<string, string>? cachedNames = null,
+        IDictionary<string, string>? customNames = null)
     {
         if (activePreset.AudioPriorityIds is { Count: > 0 })
         {
@@ -372,16 +381,21 @@ public sealed partial class AudioEndpointWatchdogService : IAudioEndpointWatchdo
                 if (renderEndpoints is { Count: > 0 })
                 {
                     var match = renderEndpoints.FirstOrDefault(e => e.State == DevicePresenceState.Active &&
-                        !MatchesBlacklist(e.Id, blacklisted, renderEndpoints, cachedNames) &&
-                        (MatchesEndpoint(candidateId, e.Id) || MatchesFriendlyName(candidateId, e.Name, cachedNames)));
+                        !AudioEndpointMatcher.MatchesBlacklist(e, blacklisted, cachedNames, customNames) &&
+                        (AudioEndpointMatcher.MatchesEndpoint(candidateId, e.Id) ||
+                         AudioEndpointMatcher.MatchesFriendlyName(candidateId, e, cachedNames, customNames)));
                     if (match != null)
                     {
                         return match.Id;
                     }
                 }
-                else if (IsEndpointAvailable(candidateId, blacklisted, renderEndpoints, cachedNames))
+                else
                 {
-                    return candidateId;
+                    var resolved = ResolveActiveEndpointId(candidateId, blacklisted, renderEndpoints, cachedNames, customNames);
+                    if (!string.IsNullOrWhiteSpace(resolved))
+                    {
+                        return resolved;
+                    }
                 }
             }
 
@@ -395,16 +409,18 @@ public sealed partial class AudioEndpointWatchdogService : IAudioEndpointWatchdo
         if (renderEndpoints is { Count: > 0 })
         {
             var matchPreferred = renderEndpoints.FirstOrDefault(e => e.State == DevicePresenceState.Active &&
-                !MatchesBlacklist(e.Id, blacklisted, renderEndpoints, cachedNames) &&
-                (MatchesEndpoint(preferredId, e.Id) || MatchesFriendlyName(preferredId, e.Name, cachedNames)));
+                !AudioEndpointMatcher.MatchesBlacklist(e, blacklisted, cachedNames, customNames) &&
+                (AudioEndpointMatcher.MatchesEndpoint(preferredId, e.Id) ||
+                 AudioEndpointMatcher.MatchesFriendlyName(preferredId, e, cachedNames, customNames)));
             if (matchPreferred != null)
             {
                 return matchPreferred.Id;
             }
 
             var matchFallback = renderEndpoints.FirstOrDefault(e => e.State == DevicePresenceState.Active &&
-                !MatchesBlacklist(e.Id, blacklisted, renderEndpoints, cachedNames) &&
-                (MatchesEndpoint(activePreset.FallbackAudioId, e.Id) || MatchesFriendlyName(activePreset.FallbackAudioId, e.Name, cachedNames)));
+                !AudioEndpointMatcher.MatchesBlacklist(e, blacklisted, cachedNames, customNames) &&
+                (AudioEndpointMatcher.MatchesEndpoint(activePreset.FallbackAudioId, e.Id) ||
+                 AudioEndpointMatcher.MatchesFriendlyName(activePreset.FallbackAudioId, e, cachedNames, customNames)));
             if (matchFallback != null)
             {
                 return matchFallback.Id;
@@ -412,162 +428,53 @@ public sealed partial class AudioEndpointWatchdogService : IAudioEndpointWatchdo
         }
         else
         {
-            if (IsEndpointAvailable(preferredId, blacklisted, renderEndpoints, cachedNames))
-            {
-                return preferredId;
-            }
-
-            if (IsEndpointAvailable(activePreset.FallbackAudioId, blacklisted, renderEndpoints, cachedNames))
-            {
-                return activePreset.FallbackAudioId;
-            }
+            return ResolveActiveEndpointId(preferredId, blacklisted, renderEndpoints, cachedNames, customNames)
+                ?? ResolveActiveEndpointId(activePreset.FallbackAudioId, blacklisted, renderEndpoints, cachedNames, customNames);
         }
 
         return null;
     }
 
-    private static bool MatchesBlacklist(
-        string? endpointId,
-        IReadOnlyList<string>? blacklisted,
-        IReadOnlyList<AudioEndpointInfo>? renderEndpoints,
-        IDictionary<string, string>? cachedNames)
-    {
-        if (string.IsNullOrWhiteSpace(endpointId) || blacklisted == null || blacklisted.Count == 0)
-        {
-            return false;
-        }
-
-        var endpoint = renderEndpoints?.FirstOrDefault(e => MatchesEndpoint(e.Id, endpointId));
-        string? endpointName = endpoint?.Name;
-
-        foreach (var b in blacklisted)
-        {
-            if (string.IsNullOrWhiteSpace(b))
-            {
-                continue;
-            }
-
-            if (MatchesEndpoint(b, endpointId))
-            {
-                return true;
-            }
-
-            if (!string.IsNullOrWhiteSpace(endpointName) && MatchesFriendlyName(b, endpointName, cachedNames))
-            {
-                return true;
-            }
-
-            if (!string.IsNullOrWhiteSpace(endpointName) && cachedNames != null &&
-                cachedNames.TryGetValue(b, out var cachedBlacklistName) &&
-                !string.IsNullOrWhiteSpace(cachedBlacklistName) &&
-                string.Equals(cachedBlacklistName, endpointName, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static bool IsEndpointAvailable(
+    private static string? ResolveActiveEndpointId(
         string? candidateId,
         IReadOnlyList<string>? blacklisted,
         IReadOnlyList<AudioEndpointInfo>? renderEndpoints,
-        IDictionary<string, string>? cachedNames = null)
+        IDictionary<string, string>? cachedNames = null,
+        IDictionary<string, string>? customNames = null)
     {
         if (string.IsNullOrWhiteSpace(candidateId))
         {
-            return false;
+            return null;
         }
 
-        if (MatchesBlacklist(candidateId, blacklisted, renderEndpoints, cachedNames))
+        if (AudioEndpointMatcher.MatchesBlacklist(candidateId, blacklisted, renderEndpoints, cachedNames, customNames))
         {
-            return false;
+            return null;
         }
 
         if (renderEndpoints is { Count: > 0 })
         {
-            return renderEndpoints.Any(e => e.State == DevicePresenceState.Active &&
-                (MatchesEndpoint(candidateId, e.Id) || MatchesFriendlyName(candidateId, e.Name, cachedNames)));
+            return renderEndpoints.FirstOrDefault(e => e.State == DevicePresenceState.Active &&
+                (AudioEndpointMatcher.MatchesEndpoint(candidateId, e.Id) ||
+                 AudioEndpointMatcher.MatchesFriendlyName(candidateId, e, cachedNames, customNames)))?.Id;
         }
 
-        return true;
-    }
-
-    private static bool MatchesFriendlyName(string? candidateId, string? endpointName, IDictionary<string, string>? cachedNames)
-    {
-        if (string.IsNullOrWhiteSpace(candidateId) || string.IsNullOrWhiteSpace(endpointName) || cachedNames == null)
-        {
-            return false;
-        }
-
-        if (cachedNames.TryGetValue(candidateId, out var candidateName) && !string.IsNullOrWhiteSpace(candidateName))
-        {
-            if (string.Equals(candidateName, endpointName, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-
-            var candidateModel = ExtractModelPrefix(candidateName);
-            var endpointModel = ExtractModelPrefix(endpointName);
-            if (!string.IsNullOrWhiteSpace(candidateModel) &&
-                !string.IsNullOrWhiteSpace(endpointModel) &&
-                string.Equals(candidateModel, endpointModel, StringComparison.OrdinalIgnoreCase))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static string ExtractModelPrefix(string name)
-    {
-        int parenIdx = name.IndexOf('(');
-        return (parenIdx > 0 ? name[..parenIdx] : name).Trim();
+        return candidateId;
     }
 
     private bool IsExpectedOrIntentional(string endpointId)
     {
         if (!string.IsNullOrWhiteSpace(_activeExpectedEndpointId) &&
-            MatchesEndpoint(endpointId, _activeExpectedEndpointId))
+            AudioEndpointMatcher.MatchesEndpoint(endpointId, _activeExpectedEndpointId))
         {
             return true;
         }
 
         if (!string.IsNullOrWhiteSpace(_intentionalSwitchEndpointId) &&
-            MatchesEndpoint(endpointId, _intentionalSwitchEndpointId) &&
+            AudioEndpointMatcher.MatchesEndpoint(endpointId, _intentionalSwitchEndpointId) &&
             DateTime.UtcNow - _intentionalSwitchTimestamp < TimeSpan.FromSeconds(5))
         {
             return true;
-        }
-
-        return false;
-    }
-
-    [GeneratedRegex(@"(?:\{[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})", RegexOptions.RightToLeft)]
-    private static partial Regex GuidPattern();
-
-    private static bool MatchesEndpoint(string? idA, string? idB)
-    {
-        if (string.IsNullOrWhiteSpace(idA) || string.IsNullOrWhiteSpace(idB))
-        {
-            return false;
-        }
-
-        if (string.Equals(idA, idB, StringComparison.OrdinalIgnoreCase))
-        {
-            return true;
-        }
-
-        var matchA = GuidPattern().Match(idA);
-        var matchB = GuidPattern().Match(idB);
-
-        if (matchA.Success && matchB.Success &&
-            Guid.TryParse(matchA.Value, out var guidA) &&
-            Guid.TryParse(matchB.Value, out var guidB))
-        {
-            return guidA == guidB;
         }
 
         return false;
